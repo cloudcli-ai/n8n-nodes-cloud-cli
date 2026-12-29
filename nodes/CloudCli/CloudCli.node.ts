@@ -13,6 +13,42 @@ const SESSION_POLL_SECONDS = 5;
 const PAGE_SIZE = 100;
 
 /**
+ * The body of a failed API answer, wherever this n8n version keeps it. A call
+ * made without JSON parsing (the execute stream) has it as text.
+ */
+function apiErrorBody(error: {
+	context?: { data?: unknown };
+	response?: { body?: unknown; data?: unknown };
+}): unknown {
+	const body = error?.context?.data ?? error?.response?.body ?? error?.response?.data;
+	if (typeof body === 'string') {
+		try {
+			return JSON.parse(body);
+		} catch {
+			return body;
+		}
+	}
+	return body;
+}
+
+/** The reason the API gave for refusing a call, or '' when it gave none. */
+function apiErrorReason(body: unknown): string {
+	if (typeof body === 'string') {
+		const text = body.trim();
+		return text && text.length <= 500 && !text.startsWith('<') ? text : '';
+	}
+	if (!body || typeof body !== 'object') return '';
+	const { error, message } = body as { error?: unknown; message?: unknown };
+	if (typeof error === 'string' && error.trim()) return error.trim();
+	if (error && typeof error === 'object') {
+		const nested = (error as { message?: unknown }).message;
+		if (typeof nested === 'string' && nested.trim()) return nested.trim();
+	}
+	if (typeof message === 'string' && message.trim()) return message.trim();
+	return '';
+}
+
+/**
  * The models one agent offers in one environment, for a model dropdown.
  * Without an environment the API answers with its built-in list.
  */
@@ -1363,17 +1399,29 @@ export class CloudCli implements INodeType {
 					pairedItem: itemIndex,
 				});
 			} catch (error) {
+				const details = apiErrorBody(error);
+				const reason = apiErrorReason(details);
 				if (this.continueOnFail()) {
 					returnData.push({
 						json: {
-							error: error.message,
-							errorDetails: error.response?.body || error.response?.data || null,
+							error: reason || error.message,
+							errorDetails: details ?? null,
 						},
 						pairedItem: itemIndex,
 					});
 				} else {
 					if (error.context) {
 						error.context.itemIndex = itemIndex;
+					}
+					if (reason) {
+						// Show what the API said, not only n8n's text for the status code.
+						throw new NodeOperationError(this.getNode(), error, {
+							itemIndex,
+							message: reason,
+							description: error.description || error.message,
+						});
+					}
+					if (error.context) {
 						throw new NodeOperationError(this.getNode(), error, { itemIndex });
 					}
 					throw new NodeOperationError(this.getNode(), error, {
