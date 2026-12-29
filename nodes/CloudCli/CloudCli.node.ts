@@ -7,7 +7,48 @@ import type {
 	INodeTypeDescription,
 	IDataObject,
 } from 'n8n-workflow';
-import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
+import { NodeConnectionTypes, NodeOperationError, sleep } from 'n8n-workflow';
+
+const SESSION_POLL_SECONDS = 5;
+const PAGE_SIZE = 100;
+
+/**
+ * The models one agent offers in one environment, for a model dropdown.
+ * Without an environment the API answers with its built-in list.
+ */
+async function listProviderModels(
+	this: ILoadOptionsFunctions,
+	baseUrl: string,
+	environmentId: string,
+	provider: string,
+	filter?: string,
+): Promise<INodeListSearchResult> {
+	const response = await this.helpers.httpRequestWithAuthentication.call(this, 'cloudCliApi', {
+		method: 'GET',
+		url: `${baseUrl}/agent/models`,
+		qs: environmentId ? { environmentId } : {},
+		json: true,
+	});
+
+	const models = ((response as IDataObject)[provider] as IDataObject) || {};
+	const options = (models.OPTIONS || []) as IDataObject[];
+	const defaultModel = models.DEFAULT as string | undefined;
+	const filterLower = (filter || '').toLowerCase();
+
+	const results = options
+		.filter((option) => {
+			if (!filterLower) return true;
+			const label = (option.label as string) || '';
+			const value = (option.value as string) || '';
+			return label.toLowerCase().includes(filterLower) || value.toLowerCase().includes(filterLower);
+		})
+		.map((option) => ({
+			name: option.value === defaultModel ? `${option.label} (default)` : (option.label as string),
+			value: option.value as string,
+		}));
+
+	return { results };
+}
 
 export class CloudCli implements INodeType {
 	description: INodeTypeDescription = {
@@ -45,6 +86,10 @@ export class CloudCli implements INodeType {
 					{
 						name: 'Agent',
 						value: 'agent',
+					},
+					{
+						name: 'Agent Session',
+						value: 'agentSession',
 					},
 				],
 				default: 'environment',
@@ -115,11 +160,50 @@ export class CloudCli implements INodeType {
 					{
 						name: 'Execute',
 						value: 'execute',
-						description: 'Send a message and execute Claude Code, Cursor, Codex or Gemini agent',
+						description: 'Start a new agent session: send a message to Claude Code, Cursor, Codex or OpenCode and wait for the run to finish',
 						action: 'Execute an agent',
 					},
 				],
 				default: 'execute',
+			},
+			// Agent Session Operations
+			{
+				displayName: 'Operation',
+				name: 'operation',
+				type: 'options',
+				noDataExpression: true,
+				displayOptions: {
+					show: {
+						resource: ['agentSession'],
+					},
+				},
+				options: [
+					{
+						name: 'Get',
+						value: 'get',
+						description: 'Get one agent session and whether it is running or idle',
+						action: 'Get an agent session',
+					},
+					{
+						name: 'Get Many',
+						value: 'getMany',
+						description: 'Retrieve the agent sessions of an environment, most recently active first',
+						action: 'Get many agent sessions',
+					},
+					{
+						name: 'Get Messages',
+						value: 'getMessages',
+						description: 'Read the messages of an agent session, optionally after waiting for the agent to finish',
+						action: 'Get the messages of an agent session',
+					},
+					{
+						name: 'Send Message',
+						value: 'sendMessage',
+						description: 'Send the next message to an existing agent session',
+						action: 'Send a message to an agent session',
+					},
+				],
+				default: 'getMany',
 			},
 			// Environment ID field (for get, delete, start, stop)
 			{
@@ -347,15 +431,14 @@ export class CloudCli implements INodeType {
 						name: 'Cursor',
 						value: 'cursor',
 					},
-										{
-						name: 'Gemini',
-						value: 'gemini',
+					{
+						name: 'OpenCode',
+						value: 'opencode',
 					},
 				],
 				default: 'claude',
 				description: 'AI coding agent to use',
 			},
-			// TODO: Add a model parameter to allow users to select the AI model 
 			{
 				displayName: 'Additional Options',
 				name: 'additionalOptions',
@@ -384,6 +467,22 @@ export class CloudCli implements INodeType {
 						description: 'Whether to create a pull request after completion',
 					},
 					{
+						displayName: 'Effort',
+						name: 'effort',
+						type: 'options',
+						options: [
+							{ name: 'Default', value: '' },
+							{ name: 'High', value: 'high' },
+							{ name: 'Low', value: 'low' },
+							{ name: 'Max', value: 'max' },
+							{ name: 'Medium', value: 'medium' },
+							{ name: 'Ultra', value: 'ultra' },
+							{ name: 'XHigh', value: 'xhigh' },
+						],
+						default: '',
+						description: 'How much effort the model puts into the task. Which levels a model accepts depends on the model.',
+					},
+					{
 						displayName: 'GitHub Token',
 						name: 'githubToken',
 						type: 'string',
@@ -392,6 +491,31 @@ export class CloudCli implements INodeType {
 						},
 						default: '',
 						description: 'GitHub token for private repos or PR creation',
+					},
+					{
+						displayName: 'Model',
+						name: 'model',
+						type: 'resourceLocator',
+						default: { mode: 'list', value: '' },
+						description: 'Model the agent runs on. Leave empty to use the default model of the agent in this environment.',
+						modes: [
+							{
+								displayName: 'From List',
+								name: 'list',
+								type: 'list',
+								placeholder: 'Select a model...',
+								typeOptions: {
+									searchListMethod: 'searchModels',
+									searchable: true,
+								},
+							},
+							{
+								displayName: 'By ID',
+								name: 'id',
+								type: 'string',
+								placeholder: 'e.g. sonnet',
+							},
+						],
 					},
 					{
 						displayName: 'Project Name (Path)',
@@ -444,6 +568,224 @@ export class CloudCli implements INodeType {
 						],
 						default: 'single',
 						description: 'Choose how to return the streaming events in the workflow',
+					},
+					{
+						displayName: 'Run in Workspace Root',
+						name: 'runInWorkspaceRoot',
+						type: 'boolean',
+						default: false,
+						description: 'Whether to run the agent in /workspace itself instead of a project folder. Use this for an environment created without a GitHub repository. When on, Project Name is ignored.',
+					},
+				],
+			},
+			// Agent Session fields
+			{
+				displayName: 'Environment',
+				name: 'sessionEnvironmentId',
+				type: 'resourceLocator',
+				default: { mode: 'list', value: '' },
+				required: true,
+				displayOptions: {
+					show: {
+						resource: ['agentSession'],
+					},
+				},
+				description: 'The running environment the session belongs to',
+				modes: [
+					{
+						displayName: 'From List',
+						name: 'list',
+						type: 'list',
+						placeholder: 'Select an environment...',
+						typeOptions: {
+							searchListMethod: 'searchEnvironments',
+							searchable: true,
+						},
+					},
+					{
+						displayName: 'By ID',
+						name: 'id',
+						type: 'string',
+						placeholder: 'e.g. 550e8400-e29b-41d4-a716-446655440000',
+						validation: [
+							{
+								type: 'regex',
+								properties: {
+									regex: '^[a-f0-9-]+$',
+									errorMessage: 'Not a valid environment ID',
+								},
+							},
+						],
+					},
+				],
+			},
+			{
+				displayName: 'Session',
+				name: 'sessionId',
+				type: 'resourceLocator',
+				default: { mode: 'list', value: '' },
+				required: true,
+				displayOptions: {
+					show: {
+						resource: ['agentSession'],
+						operation: ['get', 'getMessages', 'sendMessage'],
+					},
+				},
+				description: 'The agent session to operate on',
+				modes: [
+					{
+						displayName: 'From List',
+						name: 'list',
+						type: 'list',
+						placeholder: 'Select a session...',
+						typeOptions: {
+							searchListMethod: 'searchSessions',
+							searchable: true,
+						},
+					},
+					{
+						displayName: 'By ID',
+						name: 'id',
+						type: 'string',
+						placeholder: 'e.g. 0b9c1f6e-5a55-4a0e-9d0b-6f5f3c1f2a11',
+					},
+				],
+			},
+			{
+				displayName: 'Message',
+				name: 'sessionMessage',
+				type: 'string',
+				typeOptions: {
+					rows: 4,
+				},
+				required: true,
+				displayOptions: {
+					show: {
+						resource: ['agentSession'],
+						operation: ['sendMessage'],
+					},
+				},
+				default: '',
+				placeholder: 'e.g. Also add tests for the login route',
+				description: 'Next message for the agent. A session works on one message at a time, so sending while it is running fails.',
+			},
+			{
+				displayName: 'Return All',
+				name: 'returnAll',
+				type: 'boolean',
+				displayOptions: {
+					show: {
+						resource: ['agentSession'],
+						operation: ['getMany', 'getMessages'],
+					},
+				},
+				default: false,
+				description: 'Whether to return all results or only up to a given limit',
+			},
+			{
+				displayName: 'Limit',
+				name: 'limit',
+				type: 'number',
+				displayOptions: {
+					show: {
+						resource: ['agentSession'],
+						operation: ['getMany', 'getMessages'],
+						returnAll: [false],
+					},
+				},
+				typeOptions: {
+					minValue: 1,
+					maxValue: 100,
+				},
+				default: 50,
+				description: 'Max number of results to return',
+			},
+			{
+				displayName: 'Options',
+				name: 'messagesOptions',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
+				displayOptions: {
+					show: {
+						resource: ['agentSession'],
+						operation: ['getMessages'],
+					},
+				},
+				options: [
+					{
+						displayName: 'Max Wait (Seconds)',
+						name: 'maxWaitSeconds',
+						type: 'number',
+						typeOptions: {
+							minValue: 5,
+							maxValue: 3600,
+						},
+						default: 300,
+						description: 'How long to wait for the agent to finish when Wait Until Idle is on. If the session is still running after that, the messages so far are returned with status "running".',
+					},
+					{
+						displayName: 'Wait Until Idle',
+						name: 'waitUntilIdle',
+						type: 'boolean',
+						default: false,
+						description: 'Whether to wait until the agent has finished its turn before reading the messages',
+					},
+				],
+			},
+			{
+				displayName: 'Options',
+				name: 'sendOptions',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
+				displayOptions: {
+					show: {
+						resource: ['agentSession'],
+						operation: ['sendMessage'],
+					},
+				},
+				options: [
+					{
+						displayName: 'Effort',
+						name: 'effort',
+						type: 'options',
+						options: [
+							{ name: 'Default', value: '' },
+							{ name: 'High', value: 'high' },
+							{ name: 'Low', value: 'low' },
+							{ name: 'Max', value: 'max' },
+							{ name: 'Medium', value: 'medium' },
+							{ name: 'Ultra', value: 'ultra' },
+							{ name: 'XHigh', value: 'xhigh' },
+						],
+						default: '',
+						description: 'How much effort the model puts into the task. Which levels a model accepts depends on the model.',
+					},
+					{
+						displayName: 'Model',
+						name: 'model',
+						type: 'resourceLocator',
+						default: { mode: 'list', value: '' },
+						description: 'Model the agent runs on. Leave empty to use the default model of the agent in this environment.',
+						modes: [
+							{
+								displayName: 'From List',
+								name: 'list',
+								type: 'list',
+								placeholder: 'Select a model...',
+								typeOptions: {
+									searchListMethod: 'searchSessionModels',
+									searchable: true,
+								},
+							},
+							{
+								displayName: 'By ID',
+								name: 'id',
+								type: 'string',
+								placeholder: 'e.g. sonnet',
+							},
+						],
 					},
 				],
 			},
@@ -526,6 +868,93 @@ export class CloudCli implements INodeType {
 				} catch {
 					return { results: [] };
 				}
+			},
+			async searchSessions(
+				this: ILoadOptionsFunctions,
+				filter?: string,
+			): Promise<INodeListSearchResult> {
+				const environmentId = this.getNodeParameter('sessionEnvironmentId.value') as string;
+				if (!environmentId) {
+					return { results: [] };
+				}
+
+				const credentials = await this.getCredentials('cloudCliApi');
+				const baseUrl = credentials.host as string;
+
+				const response = await this.helpers.httpRequestWithAuthentication.call(
+					this,
+					'cloudCliApi',
+					{
+						method: 'GET',
+						url: `${baseUrl}/agent/sessions`,
+						qs: { environmentId, limit: 100 },
+						json: true,
+					},
+				);
+
+				const sessions = (response.sessions || []) as IDataObject[];
+				const filterLower = (filter || '').toLowerCase();
+
+				const results = sessions
+					.filter((session) => {
+						if (!filterLower) return true;
+						const title = (session.title as string) || '';
+						const id = (session.id as string) || '';
+						return title.toLowerCase().includes(filterLower) || id.toLowerCase().includes(filterLower);
+					})
+					.map((session) => ({
+						name: `${session.title || session.id} (${session.provider}, ${session.status})`,
+						value: session.id as string,
+					}));
+
+				return { results };
+			},
+			async searchModels(
+				this: ILoadOptionsFunctions,
+				filter?: string,
+			): Promise<INodeListSearchResult> {
+				const environmentId = this.getNodeParameter('agentEnvironmentId.value') as string;
+				const provider = (this.getNodeParameter('provider') as string) || 'claude';
+				const credentials = await this.getCredentials('cloudCliApi');
+
+				return await listProviderModels.call(
+					this,
+					credentials.host as string,
+					environmentId,
+					provider,
+					filter,
+				);
+			},
+			async searchSessionModels(
+				this: ILoadOptionsFunctions,
+				filter?: string,
+			): Promise<INodeListSearchResult> {
+				const environmentId = this.getNodeParameter('sessionEnvironmentId.value') as string;
+				const sessionId = this.getNodeParameter('sessionId.value') as string;
+				if (!environmentId || !sessionId) {
+					return { results: [] };
+				}
+
+				const credentials = await this.getCredentials('cloudCliApi');
+				const baseUrl = credentials.host as string;
+
+				// A session keeps the agent it was started with, so its models are that agent's.
+				const response = await this.helpers.httpRequestWithAuthentication.call(
+					this,
+					'cloudCliApi',
+					{
+						method: 'GET',
+						url: `${baseUrl}/agent/sessions/${encodeURIComponent(sessionId)}`,
+						qs: { environmentId },
+						json: true,
+					},
+				);
+				const provider = ((response.session as IDataObject)?.provider as string) || '';
+				if (!provider) {
+					return { results: [] };
+				}
+
+				return await listProviderModels.call(this, baseUrl, environmentId, provider, filter);
 			},
 		},
 	};
@@ -657,7 +1086,10 @@ export class CloudCli implements INodeType {
 						let projectName = '';
 						const projectNameValue = additionalOptions.projectName as { value: string } | undefined;
 
-						if (projectNameValue && projectNameValue.value) {
+						if (additionalOptions.runInWorkspaceRoot) {
+							// The API runs the agent in /workspace itself when no project is named.
+							projectName = '';
+						} else if (projectNameValue && projectNameValue.value) {
 							projectName = projectNameValue.value;
 						} else {
 							// Fetch environment details to get the name
@@ -679,10 +1111,20 @@ export class CloudCli implements INodeType {
 
 						const body: IDataObject = {
 							environmentId,
-							projectName,
 							message,
 							provider,
 						};
+						if (projectName) {
+							body.projectName = projectName;
+						}
+
+						const modelValue = additionalOptions.model as { value: string } | undefined;
+						if (modelValue && modelValue.value) {
+							body.model = modelValue.value;
+						}
+						if (additionalOptions.effort) {
+							body.effort = additionalOptions.effort;
+						}
 
 						if (additionalOptions.createBranch) {
 							body.createBranch = additionalOptions.createBranch;
@@ -755,6 +1197,156 @@ export class CloudCli implements INodeType {
 								parse_error: error.message,
 							};
 						}
+					} else {
+						throw new NodeOperationError(this.getNode(), `Unknown operation: ${operation}`, {
+							itemIndex,
+						});
+					}
+				} else if (resource === 'agentSession') {
+					const environmentId = (
+						this.getNodeParameter('sessionEnvironmentId', itemIndex) as { value: string }
+					).value;
+
+					if (operation === 'getMany') {
+						const returnAll = this.getNodeParameter('returnAll', itemIndex, false) as boolean;
+						const limit = returnAll
+							? Infinity
+							: (this.getNodeParameter('limit', itemIndex, 50) as number);
+
+						const sessions: IDataObject[] = [];
+						let offset = 0;
+						let hasMore = true;
+						while (hasMore && sessions.length < limit) {
+							const page = (await this.helpers.httpRequestWithAuthentication.call(
+								this,
+								'cloudCliApi',
+								{
+									method: 'GET',
+									url: `${baseUrl}/agent/sessions`,
+									qs: {
+										environmentId,
+										limit: Math.min(PAGE_SIZE, limit - sessions.length),
+										offset,
+									},
+									json: true,
+								},
+							)) as IDataObject;
+							const pageSessions = (page.sessions || []) as IDataObject[];
+							sessions.push(...pageSessions);
+							offset += pageSessions.length;
+							hasMore = page.hasMore === true && pageSessions.length > 0;
+						}
+
+						for (const session of sessions) {
+							returnData.push({
+								json: { ...session, environmentId },
+								pairedItem: itemIndex,
+							});
+						}
+						continue; // Skip the default push at the end
+					}
+
+					const sessionId = (this.getNodeParameter('sessionId', itemIndex) as { value: string })
+						.value;
+					const sessionUrl = `${baseUrl}/agent/sessions/${encodeURIComponent(sessionId)}`;
+
+					if (operation === 'get') {
+						const response = (await this.helpers.httpRequestWithAuthentication.call(
+							this,
+							'cloudCliApi',
+							{
+								method: 'GET',
+								url: sessionUrl,
+								qs: { environmentId },
+								json: true,
+							},
+						)) as IDataObject;
+
+						responseData = { ...((response.session as IDataObject) || response), environmentId };
+					} else if (operation === 'getMessages') {
+						const options = this.getNodeParameter('messagesOptions', itemIndex, {}) as IDataObject;
+						const returnAll = this.getNodeParameter('returnAll', itemIndex, false) as boolean;
+						const limit = returnAll
+							? Infinity
+							: (this.getNodeParameter('limit', itemIndex, 50) as number);
+
+						if (options.waitUntilIdle) {
+							const maxWaitSeconds = (options.maxWaitSeconds as number) || 300;
+							const deadline = Date.now() + maxWaitSeconds * 1000;
+							for (;;) {
+								const state = (await this.helpers.httpRequestWithAuthentication.call(
+									this,
+									'cloudCliApi',
+									{
+										method: 'GET',
+										url: `${sessionUrl}/messages`,
+										qs: { environmentId, limit: 1 },
+										json: true,
+									},
+								)) as IDataObject;
+								if (state.status === 'idle' || Date.now() >= deadline) break;
+								await sleep(SESSION_POLL_SECONDS * 1000);
+							}
+						}
+
+						// The API counts pages from the newest message and returns each page
+						// oldest first, so earlier pages go in front.
+						let messages: IDataObject[] = [];
+						let status = '';
+						let total = 0;
+						let offset = 0;
+						let hasMore = true;
+						while (hasMore && messages.length < limit) {
+							const page = (await this.helpers.httpRequestWithAuthentication.call(
+								this,
+								'cloudCliApi',
+								{
+									method: 'GET',
+									url: `${sessionUrl}/messages`,
+									qs: {
+										environmentId,
+										limit: Math.min(PAGE_SIZE, limit - messages.length),
+										offset,
+									},
+									json: true,
+								},
+							)) as IDataObject;
+							const pageMessages = (page.messages || []) as IDataObject[];
+							if (offset === 0) {
+								status = (page.status as string) || '';
+								total = (page.total as number) || 0;
+							}
+							messages = [...pageMessages, ...messages];
+							offset += pageMessages.length;
+							hasMore = page.hasMore === true && pageMessages.length > 0;
+						}
+
+						responseData = { sessionId, environmentId, status, total, messages };
+					} else if (operation === 'sendMessage') {
+						const message = this.getNodeParameter('sessionMessage', itemIndex) as string;
+						const options = this.getNodeParameter('sendOptions', itemIndex, {}) as IDataObject;
+
+						const body: IDataObject = { environmentId, message };
+						const modelValue = options.model as { value: string } | undefined;
+						if (modelValue && modelValue.value) {
+							body.model = modelValue.value;
+						}
+						if (options.effort) {
+							body.effort = options.effort;
+						}
+
+						const response = (await this.helpers.httpRequestWithAuthentication.call(
+							this,
+							'cloudCliApi',
+							{
+								method: 'POST',
+								url: `${sessionUrl}/messages`,
+								body,
+								json: true,
+							},
+						)) as IDataObject;
+
+						responseData = { ...((response.session as IDataObject) || response), environmentId };
 					} else {
 						throw new NodeOperationError(this.getNode(), `Unknown operation: ${operation}`, {
 							itemIndex,
