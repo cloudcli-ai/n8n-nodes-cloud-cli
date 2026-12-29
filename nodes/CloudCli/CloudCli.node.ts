@@ -782,7 +782,7 @@ export class CloudCli implements INodeType {
 				} else {
 					if (error.context) {
 						error.context.itemIndex = itemIndex;
-						throw error;
+						throw new NodeOperationError(this.getNode(), error, { itemIndex });
 					}
 					throw new NodeOperationError(this.getNode(), error, {
 						itemIndex,
